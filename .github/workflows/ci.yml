@@ -1,0 +1,331 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  FLUTTER_VERSION: '3.24.0'
+  JAVA_VERSION: '17'
+
+jobs:
+  # Analyze and test Dart code
+  dart_analysis:
+    name: Dart Analysis & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Verify formatting
+        run: dart format --output=none --set-exit-if-changed .
+        
+      - name: Analyze project source
+        run: flutter analyze
+        
+      - name: Run unit tests
+        run: flutter test --coverage
+        
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: coverage/lcov.info
+          fail_ci_if_error: true
+
+  # Build and test Android native components
+  android_build:
+    name: Android Build & Test
+    runs-on: ubuntu-latest
+    needs: dart_analysis
+    strategy:
+      matrix:
+        api-level: [21, 28, 34]
+        target: [default, google_apis]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: ${{ env.JAVA_VERSION }}
+          
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r25c
+          
+      - name: Cache Gradle packages
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+            
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Download JUCE framework
+        run: |
+          cd native
+          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce
+          
+      - name: Build Android library
+        run: |
+          cd android
+          ./gradlew assembleDebug assembleRelease
+          
+      - name: Run Android tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: Nexus 6
+          script: |
+            cd example
+            flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_test.dart -d android
+            
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: android-build-${{ matrix.api-level }}
+          path: |
+            android/build/outputs/aar/
+            android/build/intermediates/cmake/
+
+  # Build and test iOS components
+  ios_build:
+    name: iOS Build & Test
+    runs-on: macos-latest
+    needs: dart_analysis
+    strategy:
+      matrix:
+        ios-version: ['16.4', '17.2']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+          
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Download JUCE framework
+        run: |
+          cd native
+          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce
+          
+      - name: Build iOS framework
+        run: |
+          cd ios
+          pod install
+          xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+          
+      - name: Run iOS tests
+        run: |
+          cd example
+          flutter test integration_test/app_test.dart
+          
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: ios-build-${{ matrix.ios-version }}
+          path: |
+            ios/build/
+            example/ios/build/
+
+  # Build desktop versions (for completeness)
+  desktop_build:
+    name: Desktop Build
+    runs-on: ${{ matrix.os }}
+    needs: dart_analysis
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ninja-build libgtk-3-dev libasound2-dev
+          
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Enable desktop platforms
+        run: |
+          flutter config --enable-linux-desktop --enable-macos-desktop --enable-windows-desktop
+          
+      - name: Download JUCE framework
+        run: |
+          cd native
+          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce
+          
+      - name: Build example app
+        run: |
+          cd example
+          flutter build ${{ matrix.platform }}
+          
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: desktop-build-${{ matrix.platform }}
+          path: example/build/${{ matrix.platform }}/
+
+  # Package and publish
+  publish:
+    name: Publish Package
+    runs-on: ubuntu-latest
+    needs: [android_build, ios_build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Verify package
+        run: |
+          flutter pub publish --dry-run
+          
+      - name: Publish to pub.dev
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          PUB_CREDENTIALS: ${{ secrets.PUB_CREDENTIALS }}
+        run: |
+          mkdir -p ~/.config/dart
+          echo '${{ secrets.PUB_CREDENTIALS }}' > ~/.config/dart/pub-credentials.json
+          flutter pub publish --force
+
+  # Create GitHub release
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Download all artifacts
+        uses: actions/download-artifact@v3
+        
+      - name: Get tag name
+        id: tag_name
+        run: echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        
+      - name: Create release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.tag_name.outputs.tag }}
+          name: Release ${{ steps.tag_name.outputs.tag }}
+          body: |
+            ## Changes in ${{ steps.tag_name.outputs.tag }}
+            
+            ### Features
+            - Comprehensive JUCE audio framework integration
+            - Cross-platform audio processing (Android, iOS)
+            - Real-time audio synthesis and effects
+            - MIDI device support
+            - Audio visualization widgets
+            
+            ### Platforms
+            - ✅ Android (API 21+)
+            - ✅ iOS (11.0+)
+            - ✅ Linux (experimental)
+            - ✅ macOS (experimental)
+            - ✅ Windows (experimental)
+            
+            See [CHANGELOG.md](CHANGELOG.md) for detailed changes.
+          files: |
+            android-build-*/**
+            ios-build-*/**
+            desktop-build-*/**
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Documentation generation
+  docs:
+    name: Generate Documentation
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          
+      - name: Install dependencies
+        run: flutter pub get
+        
+      - name: Generate documentation
+        run: |
+          dart doc .
+          
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./doc/api
+          destination_dir: api 
